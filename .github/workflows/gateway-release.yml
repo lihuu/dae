@@ -117,6 +117,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}
-          name: "dae $${{ inputs.tag }} (gateway fork)"
+          name: "dae ${{ inputs.tag }} (gateway fork)"
           generate_notes: true
           files: release/*/*
