@@ -1,0 +1,122 @@
+name: Publish Gateway Release
+run-name: Publish gateway release ${{ inputs.tag }} by @${{ github.actor }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag or ref to build (e.g. v2.2.0-gateway.1)"
+        type: string
+        required: true
+        default: "v2.2.0-gateway.1"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            goamd64: v1
+            asset_name: linux-x86_64
+          - goos: linux
+            goarch: arm64
+            goamd64: ""
+            asset_name: linux-arm64
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      GOAMD64: ${{ matrix.goamd64 }}
+      ASSET_NAME: ${{ matrix.asset_name }}
+      CGO_ENABLED: 0
+      VERSION: ${{ inputs.tag }}
+
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: refs/tags/${{ inputs.tag }}
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang-15 llvm-15 zip
+
+      - name: Fetch submodules and Go modules
+        run: |
+          git submodule update --init --recursive
+          go mod download -modcacherw
+
+      - name: Create source archive (AGPL-3.0)
+        if: matrix.goarch == 'amd64'
+        run: |
+          mkdir -p ./bundled
+          if [ -f scripts/archive-source.sh ]; then
+            bash scripts/archive-source.sh
+          fi
+
+      - name: Build dae
+        env:
+          GOFLAGS: "-modcacherw"
+        run: |
+          export OUTPUT=pkgdir/usr/bin/dae
+          export CLANG=clang-15
+          export STRIP=llvm-strip-15
+          make
+          install -Dm644 ./install/dae.service -t ./pkgdir/usr/lib/systemd/system/
+          install -d ./pkgdir/usr/share/dae/
+          ./scripts/fetch-geo-data.sh ./pkgdir/usr/share/dae
+          install -D pkgdir/usr/share/dae/geo{ip,site}.dat install/{dae.service,empty.dae} example.dae -t ./zip/
+          install -D pkgdir/usr/bin/dae "./zip/dae-${ASSET_NAME}"
+
+      - name: Smoke test (amd64)
+        if: matrix.goarch == 'amd64'
+        run: ./pkgdir/usr/bin/dae --version
+
+      - name: Package zip and SHA2-256 digest
+        run: |
+          mkdir -p ./bundled
+          (cd zip && zip -9vr "../bundled/dae-${ASSET_NAME}.zip" .)
+          cd bundled
+          for f in *.zip; do
+            sum=$(sha256sum "$f" | awk '{print $1}')
+            echo "SHA2-256=${sum}" > "${f}.dgst"
+          done
+          ls -lh
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dae-${{ matrix.asset_name }}
+          path: ./bundled/*
+
+  release:
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: "dae $${{ inputs.tag }} (gateway fork)"
+          generate_notes: true
+          files: release/*/*
